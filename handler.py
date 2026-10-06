@@ -6,6 +6,7 @@ import traceback  # <--- [QUAN TRỌNG] Thư viện để in chi tiết lỗi
 import subprocess
 from urllib.parse import urlparse
 from ai_engine import MeetingAssistant
+from refine_audio import refine_manifest
 
 # ==========================================
 # HẰNG SỐ & HELPER
@@ -105,12 +106,20 @@ def handler(job):
     job_input = job["input"]
     job_id = job["id"]
     action = job_input.get("action", "transcribe")
+    is_refinement = action == "refine_meeting"
     language = job_input.get("language", "vi")  # "vi" (default) or "en"
     
     print(f"📥 [JOB {job_id}] Nhận yêu cầu: {action} | language={language}")
 
     try:
         # --- XỬ LÝ TRANSCRIBE ---
+        if action == "refine_meeting":
+            chunks = job_input.get("audio_chunks")
+            if chunks:
+                transcript = refine_manifest(ai_engine, chunks, download_file, language)
+                return {"status": "success", "transcript": transcript}
+            # A normal recording already has a continuous audio URL.
+            action = "transcribe"
         if action == "transcribe":
             audio_url = job_input.get("audio_url")
 
@@ -133,6 +142,11 @@ def handler(job):
 
                 # 3. Gọi AI Engine với file WAV chuẩn
                 result = ai_engine.process_audio_to_transcript(wav_filename, language=language)
+                if is_refinement:
+                    for segment in result:
+                        segment["speakerId"] = str(segment["speakerId"])
+                        segment["uncertain"] = True
+                        segment["speakerSource"] = "diarization"
                 return {"status": "success", "transcript": result}
 
             except Exception as e:
