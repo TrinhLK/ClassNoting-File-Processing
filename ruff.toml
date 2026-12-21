@@ -1,0 +1,13 @@
+# Cấu hình ruff (lint + format) cho repo Python của ClassNoting.
+# Chạy: ruff check .   |   ruff format .
+target-version = "py311"
+line-length = 100
+extend-exclude = [".venv", "model_*", "__pycache__"]
+
+[lint]
+# E/W: pycodestyle, F: pyflakes, I: sắp xếp import, B: bugbear, UP: cú pháp Python mới
+select = ["E", "W", "F", "I", "B", "UP"]
+ignore = ["E501"]  # độ dài dòng do formatter lo
+
+[format]
+quote-style = "double"

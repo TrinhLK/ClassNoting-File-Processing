@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+env/
+.env
+.env.*
+.DS_Store
+.ruff_cache/
+# Cache model HuggingFace / tải về khi build
+cache/
+*.onnx
+.idea/
+.vscode/
