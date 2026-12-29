@@ -22,6 +22,7 @@ import urllib.request
 import tarfile
 import shutil
 import glob
+import hashlib
 import json
 from diarize import diarize as diarize_fn
 from torchaudio.functional import resample
@@ -62,43 +63,50 @@ def download_file(url, target_path, min_size=1024):
         if os.path.exists(target_path): os.remove(target_path)
         return False
 
+# Gipformer 1.5 (offline). Ghim vào revision phát hành theo giấy phép MIT; từ 17/12/2026
+# repo gốc đổi sang CC BY-NC 4.0 (phi thương mại), nên KHÔNG đổi sang "main" khi chưa có phép.
+# SHA-256 trùng với model mà ClassNoting-Realtime-Server đang chạy.
+GIPFORMER_DIR = "model_gipformer"
+GIPFORMER_BASE_URL = (
+    "https://huggingface.co/g-group-ai-lab/gipformer1.5-65M-rnnt/resolve/"
+    "dd9227dcd8705c13f33bdbe59728d546ab94480f"
+)
+GIPFORMER_SHA256 = {
+    "encoder.int8.onnx": "b528768939c7711a889be81a718ea7f2ee50d0d2d384d53f399e15b44bd9408c",
+    "decoder.int8.onnx": "e0a156b5454722a524230f9e35d5d928cfcdd3723437b418e5bd5e04f1c3a101",
+    "joiner.int8.onnx": "12636559d135315f002a1e1b477077d415e888477378db0fd450aee5b21ac551",
+    "tokens.txt": "f536d03c2e95ebd2930cf0abec88e823bd17d3c1933da7ae6a82db3b80605e15",
+}
+
+
+def _sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def check_and_download_sherpa_models():
-    # 1. Define URLs
-    asr_url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-zipformer-vi-2025-04-20.tar.bz2"
+    """Tải VAD và Gipformer 1.5 (tiếng Việt). Báo lỗi nếu thiếu file hoặc sai checksum."""
     vad_url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
-    
-    # 2. Check & Download VAD (Global location)
+
+    # 1. VAD (dùng chung cho cả tiếng Việt và tiếng Anh)
     if not os.path.exists("model_vi/silero_vad.onnx") or os.path.getsize("model_vi/silero_vad.onnx") < 1024:
         os.makedirs("model_vi", exist_ok=True)
         if not download_file(vad_url, "model_vi/silero_vad.onnx"):
             print("⚠️ Retrying VAD with mirror...")
             download_file("https://huggingface.co/csukuangfj/silero-vad-onnx/resolve/main/silero_vad.onnx", "model_vi/silero_vad.onnx")
 
-    # 3. Check & Download ASR (Vietnamese)
-    if not glob.glob("model_vi/encoder-*.onnx"):
-        filename = "asr_model_vi.tar.bz2"
-        if download_file(asr_url, filename):
-            print("📦 Extracting Vietnamese Zipformer ASR...")
-            try:
-                with tarfile.open(filename, "r:bz2") as tar:
-                    tar.extractall(".")
-                
-                extracted_dir = "sherpa-onnx-zipformer-vi-2025-04-20"
-                if os.path.exists(extracted_dir):
-                    os.makedirs("model_vi", exist_ok=True) 
-                    # Clean old onnx except VAD
-                    for f in glob.glob("model_vi/*.onnx"):
-                        if "silero_vad" not in f:
-                            os.remove(f)
-                    # Move new files
-                    for f in os.listdir(extracted_dir):
-                        shutil.move(os.path.join(extracted_dir, f), "model_vi")
-                    os.rmdir(extracted_dir)
-                print("✅ Vietnamese Zipformer ASR Model Ready")
-            except Exception as e:
-                print(f"❌ Extraction Failed: {e}")
-            finally:
-                if os.path.exists(filename): os.remove(filename)
+    # 2. ASR tiếng Việt
+    os.makedirs(GIPFORMER_DIR, exist_ok=True)
+    for name, expected in GIPFORMER_SHA256.items():
+        path = os.path.join(GIPFORMER_DIR, name)
+        if os.path.exists(path) and _sha256(path) == expected:
+            continue
+        if not download_file(f"{GIPFORMER_BASE_URL}/{name}", path):
+            raise RuntimeError(f"Không tải được {name} của Gipformer")
+        if _sha256(path) != expected:
+            os.remove(path)
+            raise RuntimeError(f"Sai checksum {name} của Gipformer")
+    print("✅ Gipformer 1.5 Ready")
 
 
 def check_and_download_en_sherpa_models():
@@ -234,12 +242,11 @@ class MeetingAssistant:
         # --- LOAD VIETNAMESE ZIPFORMER (ASR) ---
         print(f"⏳ [INIT] Đang load Vietnamese Zipformer (Sherpa-ONNX)...")
         try:
-            model_dir = "./model_vi"
-            tokens = os.path.join(model_dir, "tokens.txt")
-            encoder = glob.glob(os.path.join(model_dir, "encoder-*.onnx"))[0]
-            decoder = glob.glob(os.path.join(model_dir, "decoder-*.onnx"))[0]
-            joiner = glob.glob(os.path.join(model_dir, "joiner-*.onnx"))[0]
-            
+            tokens = os.path.join(GIPFORMER_DIR, "tokens.txt")
+            encoder = os.path.join(GIPFORMER_DIR, "encoder.int8.onnx")
+            decoder = os.path.join(GIPFORMER_DIR, "decoder.int8.onnx")
+            joiner = os.path.join(GIPFORMER_DIR, "joiner.int8.onnx")
+
             self.recognizer_vi = sherpa_onnx.OfflineRecognizer.from_transducer(
                 tokens=tokens,
                 encoder=encoder,
