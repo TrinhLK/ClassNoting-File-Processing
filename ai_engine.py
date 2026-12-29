@@ -150,6 +150,66 @@ def check_and_download_en_sherpa_models():
 #   giúp phát hiện lỗi sớm thay vì download ngầm khi import.
 
 
+VAD_WINDOW = 512
+
+
+class SpeechChunk:
+    """Một đoạn có tiếng nói; `start` tính bằng GIÂY."""
+
+    def __init__(self, start, samples):
+        self.start = start
+        self.samples = samples
+
+
+def split_speech(vad, audio, sample_rate=16000):
+    """
+    Cắt audio tại các khoảng nghỉ bằng Silero VAD.
+
+    - `vad.pop()` không trả về gì; phải đọc `vad.front` trước khi `pop()`.
+    - Nạp từng cửa sổ nhỏ: nạp cả khối 30 giây thì VAD bỏ sót các khoảng nghỉ trong khối.
+    - `segment.start` của sherpa-onnx tính bằng số mẫu, ở đây đổi sang giây.
+    - `flush()` lấy nốt câu cuối khi file không kết thúc bằng khoảng lặng.
+    """
+    vad.reset()
+    chunks = []
+
+    def drain():
+        while not vad.empty():
+            segment = vad.front
+            chunks.append(SpeechChunk(segment.start / sample_rate, segment.samples))
+            vad.pop()
+
+    for start in range(0, len(audio), VAD_WINDOW):
+        vad.accept_waveform(audio[start:start + VAD_WINDOW])
+        drain()
+    vad.flush()
+    drain()
+    return chunks
+
+
+def merge_vi_tokens(tokens, times, offset):
+    """
+    Ghép token BPE thành từ theo dấu ranh giới của model (khoảng trắng hoặc U+2581 ở đầu).
+    Không đoán ranh giới theo nguyên âm: cách đó cắt "mười" thành "mư ời".
+    """
+    words = []
+    new_word = True
+    for i, token in enumerate(tokens):
+        if token[:1] in (" ", "\u2581"):
+            new_word = True
+        content = token.replace("\u2581", "").replace(" ", "").strip().lower()
+        if not content:
+            continue
+        end = (times[i + 1] if i + 1 < len(times) else times[i] + 0.2) + offset
+        if new_word or not words:
+            words.append({"word": content, "start": times[i] + offset, "end": end, "speaker": "SPEAKER_00"})
+            new_word = False
+        else:
+            words[-1]["word"] += content
+            words[-1]["end"] = end
+    return words
+
+
 class MeetingAssistant:
     def __init__(self):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -166,7 +226,8 @@ class MeetingAssistant:
         vad_config.silero_vad.threshold = 0.5
         vad_config.silero_vad.min_speech_duration = 0.25
         vad_config.silero_vad.min_silence_duration = 0.5
-        vad_config.silero_vad.window_size = 512
+        vad_config.silero_vad.window_size = VAD_WINDOW
+        vad_config.silero_vad.max_speech_duration = 20
         # [FIX] Increase buffer to support long files (> 5 hours)
         self.vad = sherpa_onnx.VoiceActivityDetector(vad_config, buffer_size_in_seconds=18000)
 
@@ -362,22 +423,7 @@ class MeetingAssistant:
         def _run_vad_asr():
             print("   📢 VAD+ASR thread started")
             # VAD
-            self.vad.reset()
-            speech_segments = []
-            chunk_size = 30 * 16000
-
-            for start in range(0, total_len, chunk_size):
-                end = min(start + chunk_size, total_len)
-                chunk = audio_samples[start:end]
-                self.vad.accept_waveform(chunk)
-                while not self.vad.empty():
-                    seg = self.vad.pop()
-                    speech_segments.append(seg)
-
-            while not self.vad.empty():
-                speech_segments.append(self.vad.pop())
-
-            speech_segments = [s for s in speech_segments if s is not None]
+            speech_segments = split_speech(self.vad, audio_samples)
 
             total_speech_samples = sum(len(s.samples) for s in speech_segments)
             coverage_ratio = total_speech_samples / total_len if total_len > 0 else 0
@@ -446,41 +492,7 @@ class MeetingAssistant:
                     if word_buffer:
                         words.append({"word": word_buffer, "start": word_start, "end": word_end, "speaker": "SPEAKER_00"})
                 else:
-                    word_buffer = ""
-                    word_start = -1.0
-                    word_end = -1.0
-                    vowels_str = "aăâeêioôơuưyáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"
-                    def is_vowel(c): return c in vowels_str
-                    initials = {"b","c","d","đ","g","h","k","l","m","n","p","q","r","s","t","v","x","ch","gh","gi","kh","ng","ngh","nh","ph","qu","th","tr"}
-                    for j, token in enumerate(raw_tokens):
-                        t_start = raw_times[j] + seg_start_time
-                        next_t = raw_times[j+1] if j < len(raw_times)-1 else (raw_times[j] + 0.2)
-                        t_end = next_t + seg_start_time
-                        has_boundary_marker = token.startswith(' ') or token.startswith(' ')
-                        content = token.replace(' ', '').replace(' ', '').strip().lower()
-                        if not content: continue
-                        is_vowel_start = is_vowel(content[0]) if content else False
-                        should_split = has_boundary_marker
-                        if not should_split and word_buffer and is_vowel_start:
-                            if word_buffer not in initials:
-                                last_char = word_buffer[-1]
-                                if not is_vowel(last_char):
-                                    should_split = True
-                                else:
-                                    is_dipthong_closer = (len(content) == 1) and (content in "aeiouy")
-                                    if not is_dipthong_closer:
-                                        should_split = True
-                        if should_split:
-                            if word_buffer:
-                                words.append({"word": word_buffer, "start": word_start, "end": word_end, "speaker": "SPEAKER_00"})
-                            word_buffer = content; word_start = t_start; word_end = t_end
-                        else:
-                            if not word_buffer:
-                                word_buffer = content; word_start = t_start; word_end = t_end
-                            else:
-                                word_buffer += content; word_end = t_end
-                    if word_buffer:
-                        words.append({"word": word_buffer, "start": word_start, "end": word_end, "speaker": "SPEAKER_00"})
+                    words.extend(merge_vi_tokens(raw_tokens, raw_times, seg_start_time))
 
                 del stream
                 if i % 10 == 0: self._flush_memory()
@@ -624,21 +636,8 @@ class MeetingAssistant:
         audio_samples = waveform_tensor.squeeze().numpy()
         
         # Use VAD
-        self.vad.reset()
-        speech_segments = []
-        chunk_size = 30 * 16000
         total_len = len(audio_samples)
-        
-        for start in range(0, total_len, chunk_size):
-            end = min(start + chunk_size, total_len)
-            chunk = audio_samples[start:end]
-            self.vad.accept_waveform(chunk)
-            while not self.vad.empty():
-                speech_segments.append(self.vad.pop())
-        while not self.vad.empty():
-            speech_segments.append(self.vad.pop())
-            
-        speech_segments = [s for s in speech_segments if s is not None]
+        speech_segments = split_speech(self.vad, audio_samples)
 
         # Calculate Speech Coverage
         total_speech_samples = sum(len(s.samples) for s in speech_segments)
@@ -687,53 +686,8 @@ class MeetingAssistant:
             raw_tokens = result.tokens 
             raw_times = result.timestamps
             
-            # Merge Logic (Same as before)
-            word_buffer = ""
-            word_start = -1.0
-            word_end = -1.0
-            
-            for j, token in enumerate(raw_tokens):
-                t_start = raw_times[j] + seg_start_time
-                next_t = raw_times[j+1] if j < len(raw_times)-1 else (raw_times[j] + 0.2)
-                t_end = next_t + seg_start_time
-                
-                has_boundary_marker = token.startswith(' ') or token.startswith(' ')
-                content = token.replace(' ', '').replace(' ', '').strip().lower()
-                if not content: continue 
+            final_words_stream.extend(merge_vi_tokens(raw_tokens, raw_times, seg_start_time))
 
-                vowels_str = "aăâeêioôơuưyáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"
-                def is_vowel(c): return c in vowels_str
-                initials = {"b", "c", "d", "đ", "g", "h", "k", "l", "m", "n", "p", "q", "r", "s", "t", "v", "x", "ch", "gh", "gi", "kh", "ng", "ngh", "nh", "ph", "qu", "th", "tr"}
-                
-                is_vowel_start = is_vowel(content[0]) if content else False
-                should_split = has_boundary_marker
-                
-                if not should_split and word_buffer and is_vowel_start:
-                     if word_buffer not in initials:
-                         last_char = word_buffer[-1]
-                         if not is_vowel(last_char): should_split = True
-                         else:
-                             is_dipthong_closer = (len(content) == 1) and (content in "aeiouy")
-                             if not is_dipthong_closer: should_split = True
-
-                if should_split:
-                    if word_buffer:
-                        final_words_stream.append({"word": word_buffer, "start": word_start, "end": word_end, "speaker": "SPEAKER_00"})
-                    word_buffer = content
-                    word_start = t_start
-                    word_end = t_end
-                else:
-                    if not word_buffer:
-                        word_buffer = content
-                        word_start = t_start
-                        word_end = t_end
-                    else:
-                        word_buffer += content
-                        word_end = t_end
-            
-            if word_buffer:
-                final_words_stream.append({"word": word_buffer, "start": word_start, "end": word_end, "speaker": "SPEAKER_00"})
-            
             del stream
             if i % 10 == 0: self._flush_memory()
 
