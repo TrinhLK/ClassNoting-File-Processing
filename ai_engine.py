@@ -22,6 +22,7 @@ import urllib.request
 import tarfile
 import shutil
 import glob
+import hashlib
 import json
 from diarize import diarize as diarize_fn
 from torchaudio.functional import resample
@@ -62,43 +63,50 @@ def download_file(url, target_path, min_size=1024):
         if os.path.exists(target_path): os.remove(target_path)
         return False
 
+# Gipformer 1.5 (offline). Ghim vào revision phát hành theo giấy phép MIT; từ 17/12/2026
+# repo gốc đổi sang CC BY-NC 4.0 (phi thương mại), nên KHÔNG đổi sang "main" khi chưa có phép.
+# SHA-256 trùng với model mà ClassNoting-Realtime-Server đang chạy.
+GIPFORMER_DIR = "model_gipformer"
+GIPFORMER_BASE_URL = (
+    "https://huggingface.co/g-group-ai-lab/gipformer1.5-65M-rnnt/resolve/"
+    "dd9227dcd8705c13f33bdbe59728d546ab94480f"
+)
+GIPFORMER_SHA256 = {
+    "encoder.int8.onnx": "b528768939c7711a889be81a718ea7f2ee50d0d2d384d53f399e15b44bd9408c",
+    "decoder.int8.onnx": "e0a156b5454722a524230f9e35d5d928cfcdd3723437b418e5bd5e04f1c3a101",
+    "joiner.int8.onnx": "12636559d135315f002a1e1b477077d415e888477378db0fd450aee5b21ac551",
+    "tokens.txt": "f536d03c2e95ebd2930cf0abec88e823bd17d3c1933da7ae6a82db3b80605e15",
+}
+
+
+def _sha256(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
 def check_and_download_sherpa_models():
-    # 1. Define URLs
-    asr_url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-zipformer-vi-2025-04-20.tar.bz2"
+    """Tải VAD và Gipformer 1.5 (tiếng Việt). Báo lỗi nếu thiếu file hoặc sai checksum."""
     vad_url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
-    
-    # 2. Check & Download VAD (Global location)
+
+    # 1. VAD (dùng chung cho cả tiếng Việt và tiếng Anh)
     if not os.path.exists("model_vi/silero_vad.onnx") or os.path.getsize("model_vi/silero_vad.onnx") < 1024:
         os.makedirs("model_vi", exist_ok=True)
         if not download_file(vad_url, "model_vi/silero_vad.onnx"):
             print("⚠️ Retrying VAD with mirror...")
             download_file("https://huggingface.co/csukuangfj/silero-vad-onnx/resolve/main/silero_vad.onnx", "model_vi/silero_vad.onnx")
 
-    # 3. Check & Download ASR (Vietnamese)
-    if not glob.glob("model_vi/encoder-*.onnx"):
-        filename = "asr_model_vi.tar.bz2"
-        if download_file(asr_url, filename):
-            print("📦 Extracting Vietnamese Zipformer ASR...")
-            try:
-                with tarfile.open(filename, "r:bz2") as tar:
-                    tar.extractall(".")
-                
-                extracted_dir = "sherpa-onnx-zipformer-vi-2025-04-20"
-                if os.path.exists(extracted_dir):
-                    os.makedirs("model_vi", exist_ok=True) 
-                    # Clean old onnx except VAD
-                    for f in glob.glob("model_vi/*.onnx"):
-                        if "silero_vad" not in f:
-                            os.remove(f)
-                    # Move new files
-                    for f in os.listdir(extracted_dir):
-                        shutil.move(os.path.join(extracted_dir, f), "model_vi")
-                    os.rmdir(extracted_dir)
-                print("✅ Vietnamese Zipformer ASR Model Ready")
-            except Exception as e:
-                print(f"❌ Extraction Failed: {e}")
-            finally:
-                if os.path.exists(filename): os.remove(filename)
+    # 2. ASR tiếng Việt
+    os.makedirs(GIPFORMER_DIR, exist_ok=True)
+    for name, expected in GIPFORMER_SHA256.items():
+        path = os.path.join(GIPFORMER_DIR, name)
+        if os.path.exists(path) and _sha256(path) == expected:
+            continue
+        if not download_file(f"{GIPFORMER_BASE_URL}/{name}", path):
+            raise RuntimeError(f"Không tải được {name} của Gipformer")
+        if _sha256(path) != expected:
+            os.remove(path)
+            raise RuntimeError(f"Sai checksum {name} của Gipformer")
+    print("✅ Gipformer 1.5 Ready")
 
 
 def check_and_download_en_sherpa_models():
@@ -150,6 +158,66 @@ def check_and_download_en_sherpa_models():
 #   giúp phát hiện lỗi sớm thay vì download ngầm khi import.
 
 
+VAD_WINDOW = 512
+
+
+class SpeechChunk:
+    """Một đoạn có tiếng nói; `start` tính bằng GIÂY."""
+
+    def __init__(self, start, samples):
+        self.start = start
+        self.samples = samples
+
+
+def split_speech(vad, audio, sample_rate=16000):
+    """
+    Cắt audio tại các khoảng nghỉ bằng Silero VAD.
+
+    - `vad.pop()` không trả về gì; phải đọc `vad.front` trước khi `pop()`.
+    - Nạp từng cửa sổ nhỏ: nạp cả khối 30 giây thì VAD bỏ sót các khoảng nghỉ trong khối.
+    - `segment.start` của sherpa-onnx tính bằng số mẫu, ở đây đổi sang giây.
+    - `flush()` lấy nốt câu cuối khi file không kết thúc bằng khoảng lặng.
+    """
+    vad.reset()
+    chunks = []
+
+    def drain():
+        while not vad.empty():
+            segment = vad.front
+            chunks.append(SpeechChunk(segment.start / sample_rate, segment.samples))
+            vad.pop()
+
+    for start in range(0, len(audio), VAD_WINDOW):
+        vad.accept_waveform(audio[start:start + VAD_WINDOW])
+        drain()
+    vad.flush()
+    drain()
+    return chunks
+
+
+def merge_vi_tokens(tokens, times, offset):
+    """
+    Ghép token BPE thành từ theo dấu ranh giới của model (khoảng trắng hoặc U+2581 ở đầu).
+    Không đoán ranh giới theo nguyên âm: cách đó cắt "mười" thành "mư ời".
+    """
+    words = []
+    new_word = True
+    for i, token in enumerate(tokens):
+        if token[:1] in (" ", "\u2581"):
+            new_word = True
+        content = token.replace("\u2581", "").replace(" ", "").strip().lower()
+        if not content:
+            continue
+        end = (times[i + 1] if i + 1 < len(times) else times[i] + 0.2) + offset
+        if new_word or not words:
+            words.append({"word": content, "start": times[i] + offset, "end": end, "speaker": "SPEAKER_00"})
+            new_word = False
+        else:
+            words[-1]["word"] += content
+            words[-1]["end"] = end
+    return words
+
+
 class MeetingAssistant:
     def __init__(self):
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
@@ -166,19 +234,19 @@ class MeetingAssistant:
         vad_config.silero_vad.threshold = 0.5
         vad_config.silero_vad.min_speech_duration = 0.25
         vad_config.silero_vad.min_silence_duration = 0.5
-        vad_config.silero_vad.window_size = 512
+        vad_config.silero_vad.window_size = VAD_WINDOW
+        vad_config.silero_vad.max_speech_duration = 20
         # [FIX] Increase buffer to support long files (> 5 hours)
         self.vad = sherpa_onnx.VoiceActivityDetector(vad_config, buffer_size_in_seconds=18000)
 
         # --- LOAD VIETNAMESE ZIPFORMER (ASR) ---
         print(f"⏳ [INIT] Đang load Vietnamese Zipformer (Sherpa-ONNX)...")
         try:
-            model_dir = "./model_vi"
-            tokens = os.path.join(model_dir, "tokens.txt")
-            encoder = glob.glob(os.path.join(model_dir, "encoder-*.onnx"))[0]
-            decoder = glob.glob(os.path.join(model_dir, "decoder-*.onnx"))[0]
-            joiner = glob.glob(os.path.join(model_dir, "joiner-*.onnx"))[0]
-            
+            tokens = os.path.join(GIPFORMER_DIR, "tokens.txt")
+            encoder = os.path.join(GIPFORMER_DIR, "encoder.int8.onnx")
+            decoder = os.path.join(GIPFORMER_DIR, "decoder.int8.onnx")
+            joiner = os.path.join(GIPFORMER_DIR, "joiner.int8.onnx")
+
             self.recognizer_vi = sherpa_onnx.OfflineRecognizer.from_transducer(
                 tokens=tokens,
                 encoder=encoder,
@@ -362,22 +430,7 @@ class MeetingAssistant:
         def _run_vad_asr():
             print("   📢 VAD+ASR thread started")
             # VAD
-            self.vad.reset()
-            speech_segments = []
-            chunk_size = 30 * 16000
-
-            for start in range(0, total_len, chunk_size):
-                end = min(start + chunk_size, total_len)
-                chunk = audio_samples[start:end]
-                self.vad.accept_waveform(chunk)
-                while not self.vad.empty():
-                    seg = self.vad.pop()
-                    speech_segments.append(seg)
-
-            while not self.vad.empty():
-                speech_segments.append(self.vad.pop())
-
-            speech_segments = [s for s in speech_segments if s is not None]
+            speech_segments = split_speech(self.vad, audio_samples)
 
             total_speech_samples = sum(len(s.samples) for s in speech_segments)
             coverage_ratio = total_speech_samples / total_len if total_len > 0 else 0
@@ -446,41 +499,7 @@ class MeetingAssistant:
                     if word_buffer:
                         words.append({"word": word_buffer, "start": word_start, "end": word_end, "speaker": "SPEAKER_00"})
                 else:
-                    word_buffer = ""
-                    word_start = -1.0
-                    word_end = -1.0
-                    vowels_str = "aăâeêioôơuưyáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"
-                    def is_vowel(c): return c in vowels_str
-                    initials = {"b","c","d","đ","g","h","k","l","m","n","p","q","r","s","t","v","x","ch","gh","gi","kh","ng","ngh","nh","ph","qu","th","tr"}
-                    for j, token in enumerate(raw_tokens):
-                        t_start = raw_times[j] + seg_start_time
-                        next_t = raw_times[j+1] if j < len(raw_times)-1 else (raw_times[j] + 0.2)
-                        t_end = next_t + seg_start_time
-                        has_boundary_marker = token.startswith(' ') or token.startswith(' ')
-                        content = token.replace(' ', '').replace(' ', '').strip().lower()
-                        if not content: continue
-                        is_vowel_start = is_vowel(content[0]) if content else False
-                        should_split = has_boundary_marker
-                        if not should_split and word_buffer and is_vowel_start:
-                            if word_buffer not in initials:
-                                last_char = word_buffer[-1]
-                                if not is_vowel(last_char):
-                                    should_split = True
-                                else:
-                                    is_dipthong_closer = (len(content) == 1) and (content in "aeiouy")
-                                    if not is_dipthong_closer:
-                                        should_split = True
-                        if should_split:
-                            if word_buffer:
-                                words.append({"word": word_buffer, "start": word_start, "end": word_end, "speaker": "SPEAKER_00"})
-                            word_buffer = content; word_start = t_start; word_end = t_end
-                        else:
-                            if not word_buffer:
-                                word_buffer = content; word_start = t_start; word_end = t_end
-                            else:
-                                word_buffer += content; word_end = t_end
-                    if word_buffer:
-                        words.append({"word": word_buffer, "start": word_start, "end": word_end, "speaker": "SPEAKER_00"})
+                    words.extend(merge_vi_tokens(raw_tokens, raw_times, seg_start_time))
 
                 del stream
                 if i % 10 == 0: self._flush_memory()
@@ -624,21 +643,8 @@ class MeetingAssistant:
         audio_samples = waveform_tensor.squeeze().numpy()
         
         # Use VAD
-        self.vad.reset()
-        speech_segments = []
-        chunk_size = 30 * 16000
         total_len = len(audio_samples)
-        
-        for start in range(0, total_len, chunk_size):
-            end = min(start + chunk_size, total_len)
-            chunk = audio_samples[start:end]
-            self.vad.accept_waveform(chunk)
-            while not self.vad.empty():
-                speech_segments.append(self.vad.pop())
-        while not self.vad.empty():
-            speech_segments.append(self.vad.pop())
-            
-        speech_segments = [s for s in speech_segments if s is not None]
+        speech_segments = split_speech(self.vad, audio_samples)
 
         # Calculate Speech Coverage
         total_speech_samples = sum(len(s.samples) for s in speech_segments)
@@ -687,53 +693,8 @@ class MeetingAssistant:
             raw_tokens = result.tokens 
             raw_times = result.timestamps
             
-            # Merge Logic (Same as before)
-            word_buffer = ""
-            word_start = -1.0
-            word_end = -1.0
-            
-            for j, token in enumerate(raw_tokens):
-                t_start = raw_times[j] + seg_start_time
-                next_t = raw_times[j+1] if j < len(raw_times)-1 else (raw_times[j] + 0.2)
-                t_end = next_t + seg_start_time
-                
-                has_boundary_marker = token.startswith(' ') or token.startswith(' ')
-                content = token.replace(' ', '').replace(' ', '').strip().lower()
-                if not content: continue 
+            final_words_stream.extend(merge_vi_tokens(raw_tokens, raw_times, seg_start_time))
 
-                vowels_str = "aăâeêioôơuưyáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"
-                def is_vowel(c): return c in vowels_str
-                initials = {"b", "c", "d", "đ", "g", "h", "k", "l", "m", "n", "p", "q", "r", "s", "t", "v", "x", "ch", "gh", "gi", "kh", "ng", "ngh", "nh", "ph", "qu", "th", "tr"}
-                
-                is_vowel_start = is_vowel(content[0]) if content else False
-                should_split = has_boundary_marker
-                
-                if not should_split and word_buffer and is_vowel_start:
-                     if word_buffer not in initials:
-                         last_char = word_buffer[-1]
-                         if not is_vowel(last_char): should_split = True
-                         else:
-                             is_dipthong_closer = (len(content) == 1) and (content in "aeiouy")
-                             if not is_dipthong_closer: should_split = True
-
-                if should_split:
-                    if word_buffer:
-                        final_words_stream.append({"word": word_buffer, "start": word_start, "end": word_end, "speaker": "SPEAKER_00"})
-                    word_buffer = content
-                    word_start = t_start
-                    word_end = t_end
-                else:
-                    if not word_buffer:
-                        word_buffer = content
-                        word_start = t_start
-                        word_end = t_end
-                    else:
-                        word_buffer += content
-                        word_end = t_end
-            
-            if word_buffer:
-                final_words_stream.append({"word": word_buffer, "start": word_start, "end": word_end, "speaker": "SPEAKER_00"})
-            
             del stream
             if i % 10 == 0: self._flush_memory()
 

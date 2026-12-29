@@ -159,7 +159,7 @@ python builder.py
 
 Script sẽ tải về `/workspace/cache` (hoặc `./cache` nếu local):
 - Pyannote diarization model (~50 MB)
-- Vietnamese Zipformer ASR + Silero VAD (~280 MB)
+- Gipformer 1.5 (tiếng Việt, INT8) + Silero VAD (~74 MB)
 - English Zipformer ASR + Silero VAD (~290 MB)
 
 ---
@@ -744,12 +744,14 @@ Server-local/
 ├── .gitignore               # Ignore model_vi/, model_en/, env/, temp_uploads/
 ├── versions_local.txt       # Snapshot pip list (local env)
 │
-├── model_vi/                # Vietnamese Zipformer (epoch-20, ~280MB)
-│   ├── encoder-epoch-20-avg-10.onnx
-│   ├── decoder-epoch-20-avg-10.onnx
-│   ├── joiner-epoch-20-avg-10.onnx
-│   ├── silero_vad.onnx      # Voice Activity Detection
-│   └── tokens.txt           # BPE tokens
+├── model_vi/
+│   └── silero_vad.onnx      # Voice Activity Detection
+│
+├── model_gipformer/         # Gipformer 1.5 tiếng Việt, INT8 (~73MB, kiểm tra SHA-256)
+│   ├── encoder.int8.onnx
+│   ├── decoder.int8.onnx
+│   ├── joiner.int8.onnx
+│   └── tokens.txt
 │
 └── model_en/                # English Zipformer GigaSpeech (~290MB)
     ├── encoder-epoch-30-avg-1.onnx
@@ -802,7 +804,7 @@ Vào RunPod Console → Serverless → Endpoint → **Environment Variables** �
 - Token `HF_TOKEN` chưa được set hoặc sai
 - Chưa accept terms tại https://huggingface.co/pyannote/speaker-diarization-community-1
 
-### ❌ `FileNotFoundError: model_vi/encoder-*.onnx`
+### ❌ `Không tải được ... của Gipformer`
 - Chưa chạy `python builder.py` để tải models
 - Hoặc `HF_HOME` trỏ sai chỗ
 
@@ -834,6 +836,6 @@ Vào RunPod Console → Serverless → Endpoint → **Environment Variables** �
 
 - **Sherpa-ONNX**: Apache 2.0 (k2-fsa)
 - **Pyannote Audio**: MIT
-- **Vietnamese Zipformer**: https://huggingface.co/zzasdf/viet_iter3_pseudo_label
+- **Gipformer 1.5**: https://github.com/ggroup-ai-lab/gipformer (ghim revision trước 17/12/2026, khi repo còn giấy phép MIT; các bản sau là CC BY-NC 4.0, phi thương mại)
 - **English Zipformer (GigaSpeech)**: https://github.com/k2-fsa/sherpa-onnx
 - **Silero VAD**: MIT
